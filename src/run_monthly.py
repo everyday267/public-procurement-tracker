@@ -5,6 +5,7 @@
     python -m src.run_monthly --month 2026-05 --db procurement.db
     python -m src.run_monthly --month 2026-05 --sources lh,kr_rail
 """
+import os
 import uuid
 import logging
 import argparse
@@ -58,6 +59,7 @@ SELF_SCOPED = ["lh", "kepco", "kwater", "ex", "kogas"] + list(GENCO_ADAPTERS)
 NOTICE_COLS = [
     "notice_no", "title", "construction_type", "bid_method",
     "is_long_term_continuing", "estimated_price", "posted_at", "status",
+    "demand_inst", "notice_inst",                       # 수요기관 / 공고기관(발주처)
     "zone_hq", "license_conditions", "vendor_restrictions",
 ]
 AWARD_COLS = ["notice_no", "bidder_name", "bidder_biz_no", "award_price", "award_rate", "expect_price"]
@@ -73,9 +75,14 @@ CONTRACT_OUT_COLS = [
 
 
 def _is_target_contract(c: dict) -> bool:
-    """체결일 기준 대상 계약: 계약금액 100억↑ + 공사(구분 정보가 있으면 공사)."""
-    price = c.get("contract_price")
-    if price is None or price < CONSTRUCTION_MIN_PRICE:
+    """체결일 기준 대상 계약: 공사 + (계약금액 또는 총계약금액) 100억↑.
+
+    장기계속공사 차수 계약은 contract_price(차수 금액)가 100억 미만이어도
+    total_contract_price(총계약금액)가 100억↑이면 대상 — 총액 기준 판단.
+    """
+    amounts = [v for v in (c.get("contract_price"), c.get("total_contract_price"))
+               if v is not None]
+    if not amounts or max(amounts) < CONSTRUCTION_MIN_PRICE:
         return False
     bd = c.get("bsns_div")
     return bd is None or "공사" in str(bd)
@@ -343,8 +350,19 @@ def run(month: Optional[str] = None, db_path: str = "procurement.db", output_dir
                           and g2b.passes_filter(n) and n.get("notice_no")}
             logger.info("[G2B 공용] 전국 공고=%d, 대상(공사100억↑)=%d → 계약·낙찰은 대상 공고번호로만 조회",
                         len(raw_n), len(target_nos))
-            raw_a = list(g2b.fetch_awards_scoped(target_nos, start, end))
-            raw_c = list(g2b.fetch_contracts_scoped(target_nos, start, end))
+            # 계약(체결) 수집: 개방표준 계약 API가 공고번호 서버측 필터를 지원하지
+            # 않아(probe #206) 주간 전량 스윕이 필요하다(공사 100억↑만 남김).
+            # 페이징 부하가 커 기본은 생략하고, G2B_COLLECT_CONTRACTS=1일 때만
+            # 수집한다. 공고 수집은 항상 수행(핵심 산출물). 낙찰은 개방표준 API가
+            # 공고번호 타겟 불가·산출물 불필요라 상시 생략.
+            raw_a, raw_c = [], []
+            if os.getenv("G2B_COLLECT_CONTRACTS") == "1":
+                try:
+                    raw_c = list(g2b.fetch_contracts_scoped(target_nos, start, end))
+                except Exception:
+                    logger.exception("[G2B 공용] 계약 주간 스윕 실패 — 공고는 유지, 계약만 스킵")
+            else:
+                logger.info("[G2B 공용] 계약 수집 생략(G2B_COLLECT_CONTRACTS≠1) — 공고만 수집")
             logger.info("[G2B 공용] 수집 완료: 공고=%d 낙찰=%d 계약=%d",
                         len(raw_n), len(raw_a), len(raw_c))
             _log_schema("G2B 공고", raw_n)
