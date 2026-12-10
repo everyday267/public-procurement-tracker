@@ -2,34 +2,39 @@ name: monthly-collect
 
 on:
   schedule:
-    # 매월 1일 07:00 KST = 전날 22:00 UTC. 28~31일 매일 트리거되므로
-    # "날짜 가드" 스텝에서 내일이 1일인 경우에만 실제 수집을 실행한다.
-    - cron: '0 22 28-31 * *'
+    # 매월 2일 09:00 KST (= 00:00 UTC). 월말 체결 계약 반영 여유(1일)를 두고
+    # 직전 달력 월 전체를 KST 기준으로 안전하게 계산해 수집한다.
+    - cron: '0 0 2 * *'
   workflow_dispatch:
     inputs:
       month:
-        description: '수집 월 (YYYY-MM). 비우면 전월 자동 계산'
+        description: '수집 월 (YYYY-MM). 비우면 KST 기준 직전 월 자동 계산'
         required: false
       since:
-        description: '임의 시작일 (YYYY-MM-DD). 짧은 스모크 테스트용. until과 함께 지정하면 month보다 우선'
+        description: '임의 시작일 (YYYY-MM-DD). until과 함께 지정하면 month보다 우선'
         required: false
       until:
         description: '임의 종료일 (YYYY-MM-DD)'
         required: false
       sources:
-        description: '수집 소스 (쉼표구분, 예: g2b_opnstd 또는 lh,kr_rail). 비우면 전체'
+        description: '수집 소스 (쉼표구분, 예: g2b,lh,kr_rail). 비우면 기본 전체(공사전용 G2B 포함)'
         required: false
-      collect_contracts:
-        description: 'G2B 계약(체결) 수집 여부. true면 주간 전량 스윕(느림, 429 민감). 기본은 공고만.'
+      skip_g2b_contracts:
+        description: 'G2B 공사 계약 수집 생략 여부 (기본 false = 수집)'
+        required: false
+        default: 'false'
+      skip_g2b_awards:
+        description: 'G2B 공사 낙찰 수집 생략 여부 (기본 false = 수집)'
         required: false
         default: 'false'
       probe_script:
-        description: '설정 시 수집 대신 조사 스크립트 실행 (scripts/ 하위 파일명, 예: probe_phase2.py)'
+        description: '설정 시 수집 대신 조사 스크립트 실행 (scripts/ 하위 파일명)'
         required: false
 
+permissions:
+  contents: write
+
 jobs:
-  # Phase 2 조사 모드 (실행계획 §3.1): 개발 컨테이너의 네트워크 차단을 우회해
-  # 러너에서 OpenAPI 존재 여부·사이트 접근성을 조사하고 샘플을 아티팩트로 회수.
   probe:
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.probe_script != ''
     runs-on: ubuntu-latest
@@ -71,74 +76,97 @@ jobs:
       - name: 패키지 설치
         run: pip install -r requirements.txt
 
-      - name: 날짜 가드 (스케줄 실행은 매월 1일 0시 UTC 부근에서만 진행)
-        id: guard
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "should_run=true" >> $GITHUB_OUTPUT
-          elif [ "$(date -u -d 'tomorrow' +'%d')" = "01" ]; then
-            echo "should_run=true" >> $GITHUB_OUTPUT
-          else
-            echo "should_run=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: 수집 인자 계산
+      - name: 수집 기간·인자 계산 (KST 기준 안전 계산)
         id: args
-        if: steps.guard.outputs.should_run == 'true'
+        shell: bash
+        env:
+          INPUT_MONTH: ${{ github.event.inputs.month }}
+          INPUT_SINCE: ${{ github.event.inputs.since }}
+          INPUT_UNTIL: ${{ github.event.inputs.until }}
+          INPUT_SOURCES: ${{ github.event.inputs.sources }}
         run: |
-          SINCE="${{ github.event.inputs.since }}"
-          UNTIL="${{ github.event.inputs.until }}"
-          SOURCES="${{ github.event.inputs.sources }}"
-          if [ -n "$SINCE" ] && [ -n "$UNTIL" ]; then
-            # 임의 구간 (짧은 테스트). 라벨은 파일명·아티팩트명에 사용.
-            echo "cli=--since $SINCE --until $UNTIL" >> $GITHUB_OUTPUT
-            echo "label=${SINCE//-/}_${UNTIL//-/}" >> $GITHUB_OUTPUT
+          python - <<'PY'
+          import os
+          from src.run_monthly import previous_month_kst
+
+          since = os.environ.get("INPUT_SINCE", "").strip()
+          until = os.environ.get("INPUT_UNTIL", "").strip()
+          month = os.environ.get("INPUT_MONTH", "").strip()
+          sources = os.environ.get("INPUT_SOURCES", "").strip()
+
+          if since and until:
+              cli = f"--since {since} --until {until}"
+              label = f"{since.replace('-', '')}_{until.replace('-', '')}"
+          else:
+              resolved = month or previous_month_kst()
+              cli = f"--month {resolved}"
+              label = resolved.replace("-", "")
+
+          src_arg = f"--sources {sources}" if sources else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"cli={cli}\n")
+              f.write(f"label={label}\n")
+              f.write(f"sources={src_arg}\n")
+          print(f"Resolved args: {cli} {src_arg} (label={label})")
+          PY
+
+      - name: 누적 DB 복원 (Release db-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release download db-latest -p procurement.db --clobber 2>/dev/null; then
+            echo "누적 procurement.db 복원 완료 ($(ls -lh procurement.db | awk '{print $5}'))"
           else
-            if [ -n "${{ github.event.inputs.month }}" ]; then
-              MONTH="${{ github.event.inputs.month }}"
-            else
-              MONTH="$(date -u -d '1 month ago' +'%Y-%m')"
-            fi
-            echo "cli=--month $MONTH" >> $GITHUB_OUTPUT
-            echo "label=${MONTH//-/}" >> $GITHUB_OUTPUT
-          fi
-          if [ -n "$SOURCES" ]; then
-            echo "sources=--sources $SOURCES" >> $GITHUB_OUTPUT
-          else
-            echo "sources=" >> $GITHUB_OUTPUT
+            echo "기존 db-latest 없음 — 신규 procurement.db로 시작"
           fi
 
       - name: 수집 실행
-        if: steps.guard.outputs.should_run == 'true'
         run: python -m src.run_monthly ${{ steps.args.outputs.cli }} ${{ steps.args.outputs.sources }}
         env:
           G2B_API_KEY: ${{ secrets.G2B_API_KEY }}
           LH_API_KEY: ${{ secrets.LH_API_KEY }}
           KEPCO_API_KEY: ${{ secrets.KEPCO_API_KEY }}
           EX_API_KEY: ${{ secrets.EX_API_KEY }}
-          # 계약(체결) 수집은 collect_contracts=true일 때만. 기본은 공고만(빠름).
-          G2B_COLLECT_CONTRACTS: ${{ github.event.inputs.collect_contracts == 'true' && '1' || '0' }}
+          G2B_SKIP_CONTRACTS: ${{ github.event.inputs.skip_g2b_contracts == 'true' && '1' || '0' }}
+          G2B_SKIP_AWARDS: ${{ github.event.inputs.skip_g2b_awards == 'true' && '1' || '0' }}
 
-      - name: 수집 결과 요약 (표본 대조용)
-        if: steps.guard.outputs.should_run == 'true'
+      - name: GitHub Step Summary 출력
+        if: always()
         run: |
-          # 통합 조인 CSV와 계약 CSV는 전문 출력한다 — 개발 컨테이너에서
-          # 아티팩트를 내려받을 수 없어 로그가 유일한 데이터 회수 경로다.
-          for f in output/all_joined_*.csv output/*_contracts_*.csv; do
+          for f in output/summary_*.md; do
             [ -f "$f" ] || continue
-            echo "===== $f ($(($(wc -l < "$f") - 1))행) ====="
-            cat "$f"
-          done
-          for f in output/*_joined_*.csv; do
-            case "$f" in output/all_joined_*) continue ;; esac
-            [ -f "$f" ] || continue
-            echo "===== $f ($(($(wc -l < "$f") - 1))행) ====="
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
           done
 
-      - name: DB 업로드 (아티팩트)
-        if: steps.guard.outputs.should_run == 'true'
+      - name: 누적 DB 갱신 (Release db-latest)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f procurement.db ]; then
+            echo "procurement.db 없음 — 릴리스 갱신 건너뜀"
+            exit 0
+          fi
+          if gh release view db-latest >/dev/null 2>&1; then
+            gh release upload db-latest procurement.db --clobber
+          else
+            gh release create db-latest procurement.db \
+              --title "Cumulative Procurement DB" \
+              --notes "월간·분기 수집으로 자동 누적되는 SQLite DB (크로스-월 공고↔낙찰↔계약 조인용)"
+          fi
+
+      - name: DB 업로드 (아티팩트 — schema-monitor 연동)
+        if: always() && hashFiles('procurement.db') != ''
         uses: actions/upload-artifact@v4
         with:
           name: procurement-db-${{ steps.args.outputs.label }}
           path: procurement.db
+          retention-days: 90
+
+      - name: 통합 리포트 업로드 (CSV · Excel · Markdown)
+        if: always() && hashFiles('output/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: procurement-report-${{ steps.args.outputs.label }}
+          path: output/
           retention-days: 90

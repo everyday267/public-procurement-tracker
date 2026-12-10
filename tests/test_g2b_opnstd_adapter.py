@@ -158,31 +158,49 @@ def test_vat_exclusion(adapter):
 
 
 # ------------------------------------------------------------------ #
-# 날짜 분할 테스트 — 7일 단위 쫙크 분할                             #
+# 비공사 용역 오탐 차단 테스트                                           #
 # ------------------------------------------------------------------ #
 
-def test_weekly_chunk_split(adapter):
-    """쫙크 분할 로직: 14일 범위 → _request 2회 호출 확인."""
+def test_non_construction_service_blocked_even_with_gongsa_in_title(adapter):
+    """bsnsDivNm='용역'이면 제목에 '공사'가 있어도 공사로 오탐되면 안 됨."""
+    raw = {
+        "bidNtceNo": "R26BK9990001",
+        "bidNtceOrd": "000",
+        "bidNtceNm": "○○지구 주택건설공사 감리자 모집공고",
+        "bsnsDivNm": "용역",
+        "presmptPrce": "30200000000",
+    }
+    n = adapter.normalize(raw)
+    assert n["work_type"] == "용역"
+    assert adapter.passes_filter(n) is False
+
+
+# ------------------------------------------------------------------ #
+# 날짜 분할 테스트 — 2026-11-10 개정 (공고 7일 / 낙찰 7일 / 계약 1일)     #
+# ------------------------------------------------------------------ #
+
+def test_contract_daily_chunk_split(adapter):
+    """계약 1일 제한(2026-11-10 개정): 14일 범위 → _request 14회 호출."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_contracts(
             since=date(2026, 6, 1),
             until=date(2026, 6, 14),
         ))
-        assert mock_req.call_count == 2
+        assert mock_req.call_count == 14
 
 
-def test_weekly_chunk_exact_7days(adapter):
-    """7일 정확히 → _request 1회만 호출."""
+def test_contract_daily_chunk_exact_7days(adapter):
+    """계약 7일 범위 → 1일 단위 7회 호출."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_contracts(
             since=date(2026, 6, 1),
             until=date(2026, 6, 7),
         ))
-        assert mock_req.call_count == 1
+        assert mock_req.call_count == 7
 
 
 def test_award_weekly_chunk_split(adapter):
-    """낙찰 쫙크 분할: 21일 범위 → _request 3회."""
+    """낙찰 7일 분할: 21일 범위 → _request 3회."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_awards(
             since=date(2026, 6, 1),
@@ -191,63 +209,45 @@ def test_award_weekly_chunk_split(adapter):
         assert mock_req.call_count == 3
 
 
-def test_notice_single_month_one_call(adapter):
-    """한 달 이내 범위(월간 수집)는 공고 _request 1회만 호출."""
+def test_notice_single_month_splits_by_7days(adapter):
+    """공고 7일 제한(2026-11-10 개정): 31일(3월) → 5회 분할 (7+7+7+7+3)."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_notices(since=date(2025, 3, 1), until=date(2025, 3, 31)))
+    assert mock_req.call_count == 5
+    p1 = mock_req.call_args_list[0].args[1]
+    p5 = mock_req.call_args_list[4].args[1]
+    assert p1["bidNtceBgnDt"] == "202503010000"
+    assert p1["bidNtceEndDt"] == "202503072359"
+    assert p5["bidNtceBgnDt"] == "202503290000"
+    assert p5["bidNtceEndDt"] == "202503312359"
+
+
+def test_notice_exact_7days_one_call(adapter):
+    """정확히 7일 범위는 공고 _request 1회만 호출."""
+    with patch.object(adapter, "_request", return_value=[]) as mock_req:
+        list(adapter.fetch_notices(since=date(2025, 3, 1), until=date(2025, 3, 7)))
     assert mock_req.call_count == 1
 
 
-def test_notice_quarter_splits_by_month(adapter):
-    """분기(1~3월) 범위 → 공고 1개월 제한 대응으로 달 단위 3회 분할."""
+def test_notice_quarter_splits_by_7days(adapter):
+    """분기(90일: 2025-01-01~03-31) → 7일 단위 13회 분할."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_notices(since=date(2025, 1, 1), until=date(2025, 3, 31)))
-    assert mock_req.call_count == 3
-    p1 = mock_req.call_args_list[0].args[1]
-    p2 = mock_req.call_args_list[1].args[1]
-    assert p1["bidNtceBgnDt"] == "202501010000"
-    assert p1["bidNtceEndDt"] == "202501312359"   # 1월 말일까지
-    assert p2["bidNtceBgnDt"] == "202502010000"
+    assert mock_req.call_count == 13
 
 
-def test_notice_full_year_twelve_calls(adapter):
-    """연간 범위 → 12개월 분할."""
-    with patch.object(adapter, "_request", return_value=[]) as mock_req:
-        list(adapter.fetch_notices(since=date(2025, 1, 1), until=date(2025, 12, 31)))
-    assert mock_req.call_count == 12
-
-
-def test_notice_partial_month_range(adapter):
-    """월 중간에 걸친 범위(2/15~4/10) → 2·3·4월 3회 분할, 경계 정확."""
-    with patch.object(adapter, "_request", return_value=[]) as mock_req:
-        list(adapter.fetch_notices(since=date(2025, 2, 15), until=date(2025, 4, 10)))
-    assert mock_req.call_count == 3
-    calls = mock_req.call_args_list
-    assert calls[0].args[1]["bidNtceBgnDt"] == "202502150000"
-    assert calls[0].args[1]["bidNtceEndDt"] == "202502282359"
-    assert calls[2].args[1]["bidNtceBgnDt"] == "202504010000"
-    assert calls[2].args[1]["bidNtceEndDt"] == "202504102359"
-
-
-# ------------------------------------------------------------------ #
-# 계약 수집: 주간 스윕 + 어댑터단 공사 100억↑ 필터                      #
-#   (probe #206: 개방표준 계약 API는 bidNtceNo 서버측 필터 미지원 →     #
-#    공고번호 스코프 폐기, 주간 스윕 후 클라이언트 필터)                 #
-# ------------------------------------------------------------------ #
-
-def test_contracts_sweep_weekly_windows_no_bidntceno(adapter):
-    """계약은 주간창으로만 순회하고 bidNtceNo는 쓰지 않는다."""
+def test_contracts_sweep_daily_windows_no_bidntceno(adapter):
+    """계약 스윕은 1일 창으로 순회하고 bidNtceNo는 쓰지 않는다."""
     with patch.object(adapter, "_request", return_value=iter([])) as req:
         list(adapter.fetch_contracts_scoped(
-            {"N1", "N2"}, date(2026, 6, 1), date(2026, 6, 30)))
-    # 6월: 주간창 5개 (1-7, 8-14, 15-21, 22-28, 29-30)
+            {"N1", "N2"}, date(2026, 6, 1), date(2026, 6, 5)))
     assert req.call_count == 5
     for call in req.call_args_list:
         params = call.args[1]
         assert "bidNtceNo" not in params
-        assert "cntrctCnclsBgnDate" in params and "cntrctCnclsEndDate" in params
+        assert params["cntrctCnclsBgnDate"] == params["cntrctCnclsEndDate"]
     assert req.call_args_list[0].args[1]["cntrctCnclsBgnDate"] == "20260601"
-    assert req.call_args_list[0].args[1]["cntrctCnclsEndDate"] == "20260607"
+    assert req.call_args_list[4].args[1]["cntrctCnclsEndDate"] == "20260605"
 
 
 def test_contracts_sweep_yields_only_large_construction(adapter):
@@ -260,7 +260,7 @@ def test_contracts_sweep_yields_only_large_construction(adapter):
     rows = [big, installment, small, goods]
     with patch.object(adapter, "_request", side_effect=lambda *a, **k: iter(rows)):
         got = list(adapter.fetch_contracts_scoped(
-            set(), date(2026, 6, 1), date(2026, 6, 7)))  # 1주 → _request 1회
+            set(), date(2026, 6, 1), date(2026, 6, 1)))  # 1일 → _request 1회
     assert got == [big, installment]
 
 

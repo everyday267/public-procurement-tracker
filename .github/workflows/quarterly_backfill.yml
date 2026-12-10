@@ -2,9 +2,19 @@ name: quarterly-backfill
 
 on:
   schedule:
-    # 매분기 첫째달(1,4,7,10월) 1일 09:00 KST = 전날 00:00 UTC
-    - cron: '0 0 1 1,4,7,10 *'
+    # 매분기 첫째달(1,4,7,10월) 3일 09:00 KST (= 00:00 UTC)
+    - cron: '0 0 3 1,4,7,10 *'
   workflow_dispatch:
+    inputs:
+      months:
+        description: '백필 대상 월 목록 (쉼표구분, 예: 2026-07,2026-08,2026-09). 비우면 직전 3개월 자동 계산'
+        required: false
+      sources:
+        description: '수집 소스 (쉼표구분). 비우면 기본 전체'
+        required: false
+
+permissions:
+  contents: write
 
 jobs:
   backfill:
@@ -15,15 +25,85 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -r requirements.txt
-      - name: 직전 3개월 백필
+
+      - name: 누적 DB 복원 (Release db-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for i in 1 2 3; do
-            MONTH=$(date -u -d "$i month ago" +'%Y-%m')
-            echo "Backfill: $MONTH"
-            python -m src.run_monthly --month $MONTH
-          done
+          if gh release download db-latest -p procurement.db --clobber 2>/dev/null; then
+            echo "누적 procurement.db 복원 완료"
+          else
+            echo "기존 db-latest 없음 — 신규 procurement.db로 시작"
+          fi
+
+      - name: 직전 3개월 백필 (KST 안전 계산)
         env:
           G2B_API_KEY: ${{ secrets.G2B_API_KEY }}
           LH_API_KEY: ${{ secrets.LH_API_KEY }}
           KEPCO_API_KEY: ${{ secrets.KEPCO_API_KEY }}
           EX_API_KEY: ${{ secrets.EX_API_KEY }}
+          INPUT_MONTHS: ${{ github.event.inputs.months }}
+          INPUT_SOURCES: ${{ github.event.inputs.sources }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from datetime import date, datetime, timedelta, timezone
+          from dateutil.relativedelta import relativedelta
+
+          kst = timezone(timedelta(hours=9))
+          raw_months = os.environ.get("INPUT_MONTHS", "").strip()
+          if raw_months:
+              months = [m.strip() for m in raw_months.split(",") if m.strip()]
+          else:
+              now = datetime.now(kst)
+              first = date(now.year, now.month, 1)
+              months = [
+                  (first - relativedelta(months=i)).strftime("%Y-%m")
+                  for i in (3, 2, 1)
+              ]
+
+          sources = os.environ.get("INPUT_SOURCES", "").strip()
+          for m in months:
+              cmd = [sys.executable, "-m", "src.run_monthly", "--month", m]
+              if sources:
+                  cmd += ["--sources", sources]
+              print(f"=== Backfill: {m} ({' '.join(cmd)}) ===", flush=True)
+              subprocess.run(cmd, check=True)
+          PY
+
+      - name: GitHub Step Summary 출력
+        if: always()
+        run: |
+          for f in output/summary_*.md; do
+            [ -f "$f" ] || continue
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: 누적 DB 갱신 (Release db-latest)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f procurement.db ]; then
+            exit 0
+          fi
+          if gh release view db-latest >/dev/null 2>&1; then
+            gh release upload db-latest procurement.db --clobber
+          else
+            gh release create db-latest procurement.db \
+              --title "Cumulative Procurement DB" \
+              --notes "월간·분기 수집으로 자동 누적되는 SQLite DB"
+          fi
+
+      - name: 백필 DB 및 리포트 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quarterly-backfill-${{ github.run_number }}
+          path: |
+            procurement.db
+            output/
+          retention-days: 90
