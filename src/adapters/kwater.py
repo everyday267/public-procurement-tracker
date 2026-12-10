@@ -27,6 +27,11 @@ from datetime import date
 from typing import Iterable, Iterator, Optional
 
 from .scraper_base import ScraperBaseAdapter
+from ..guarantee_classifier import (
+    classify_construction_type,
+    classify_notice_guarantee,
+    is_non_construction_service,
+)
 from ..long_term_detector import detect_long_term_from_raw
 
 logger = logging.getLogger(__name__)
@@ -99,7 +104,8 @@ class KWaterAdapter(ScraperBaseAdapter):
     def normalize(self, raw: dict) -> dict:
         notice_no = self._clean(raw.get("tndrPbanno"))
         estimated_price, vat_included = self._price(raw)
-        return {
+        dept = self._clean(raw.get("cntrctDeptNm"))
+        row = {
             "notice_id":               f"kwater:{notice_no}:1",
             "source":                  self.source,
             "notice_no":               notice_no,
@@ -115,10 +121,16 @@ class KWaterAdapter(ScraperBaseAdapter):
             "posted_at":               self._parse_dt(raw.get("tndrPblancDe")),
             "bid_open_at":             self._parse_dt(raw.get("tndrPblancEnddt")),
             "status":                  self._clean(raw.get("tndrStat")) or "공고중",
+            "demand_inst":             "한국수자원공사",
+            "notice_inst":             f"한국수자원공사 {dept}".strip() if dept else "한국수자원공사",
             "raw_payload":             raw,
             "source_hash":             self._hash(raw),
             "collected_at":            None,
         }
+        tier, reason = classify_notice_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     # ── helpers ───────────────────────────────────────────────────────────
 
@@ -132,19 +144,18 @@ class KWaterAdapter(ScraperBaseAdapter):
 
     def _work_type(self, raw: dict) -> str:
         div = self._clean(raw.get("cntrctDivNm")) or ""
+        title = self._clean(raw.get("tndrPblancNm")) or ""
+        if is_non_construction_service(title, div or None):
+            return div if (div and "공사" not in div) else "용역"
         if div:
             return "공사" if "공사" in div else div
-        title = self._clean(raw.get("tndrPblancNm")) or ""
         return "공사" if "공사" in title else "미분류"
 
     def _construction_type(self, raw: dict) -> Optional[str]:
-        text = " ".join(str(raw.get(k, "")) for k in
-                        ["cntrctDivNm", "tndrPblancNm"])
-        if "전문" in text:
-            return "전문"
-        if "종합" in text:
-            return "종합"
-        return None
+        return classify_construction_type(
+            raw.get("cntrctDivNm"),
+            raw.get("tndrPblancNm"),
+        )
 
     def health_check(self) -> bool:
         try:

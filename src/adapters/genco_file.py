@@ -27,6 +27,8 @@ from typing import Iterator, Optional
 import pandas as pd
 
 from .genco_odcloud import _to_int, _to_iso  # 공용 파싱 헬퍼 재사용
+from ..guarantee_classifier import classify_contract_guarantee
+from ..long_term_detector import detect_long_term
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +128,7 @@ class FileContractsMixin:
             return
         for f in files:
             try:
-                raw = pd.ExcelFile(f).parse(0, header=None)
+                raw = pd.read_excel(f, sheet_name=0, header=None)
             except Exception:
                 logger.exception("[%s] 계약 파일 읽기 실패: %s", self.source, f)
                 continue
@@ -159,20 +161,29 @@ class FileContractsMixin:
     def normalize_contract(self, raw: dict) -> dict:
         inst = FILE_INST_NAME.get(self.source, self.source)
         dept = raw.get("담당부서")
-        return {
-            "source":           self.source,
-            "notice_no":        None,
-            "contract_no":      None,   # 파일에 계약번호 없음
-            "contract_name":    raw.get("계약명"),
-            "bsns_div":         "공사",
-            "contract_price":   raw.get("계약금액"),
+        name = raw.get("계약명")
+        row = {
+            "source":               self.source,
+            "notice_no":            None,
+            "contract_no":          None,   # 파일에 계약번호 없음
+            "contract_name":        name,
+            "bsns_div":             "공사",
+            "contract_price":       raw.get("계약금액"),
             "total_contract_price": None,
-            "contracted_at":    raw.get("계약일자"),
-            "contract_method":  None,
-            "is_long_term":     None,
-            "demand_inst":      f"{inst} {dept}".strip() if dept else inst,
-            "contract_inst":    dept or inst,
-            "contractor_name":  raw.get("업체명"),
-            "contractor_bizno": None,
-            "raw_payload":      raw,
+            "contracted_at":        raw.get("계약일자"),
+            "contract_method":      None,
+            "contract_status":      "신규계약",
+            "contract_ord":         0,
+            "is_long_term":         "장기계속" if detect_long_term(name or "") else None,
+            "is_joint_contract":    False,
+            "joint_contractors":    None,
+            "demand_inst":          f"{inst} {dept}".strip() if dept else inst,
+            "contract_inst":        dept or inst,
+            "contractor_name":      raw.get("업체명"),
+            "contractor_bizno":     None,
+            "raw_payload":          raw,
         }
+        tier, reason = classify_contract_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row

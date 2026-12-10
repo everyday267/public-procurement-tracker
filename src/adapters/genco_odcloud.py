@@ -28,6 +28,7 @@ from typing import Iterator, Optional
 
 import requests
 
+from ..guarantee_classifier import classify_contract_guarantee, is_non_construction_service
 from ..http_client import get_with_retry
 from ..long_term_detector import detect_long_term_from_raw
 
@@ -181,6 +182,8 @@ class OdcloudContractsMixin:
         name = str(_pick(raw, "계약명") or "")
         if not self._odcloud_is_construction(kind, name):
             return False
+        if is_non_construction_service(name):
+            return False
         amt = _to_int(_pick(raw, "계약금액"))
         return amt is not None and amt >= MIN_CONTRACT_PRICE
 
@@ -188,23 +191,31 @@ class OdcloudContractsMixin:
         """odcloud 계약 raw → 공통 contracts 스키마. 필드는 소스별로 있으면 채운다."""
         office = str(_pick(raw, "담당사업소", "사업소") or "").strip()
         inst = ODCLOUD_INST_NAME.get(self.source, self.source)
-        return {
-            "source":           self.source,
-            "notice_no":        None,   # odcloud 계약엔 공고번호 없음
-            "contract_no":      self._clean(_pick(raw, "계약번호")),
-            "contract_name":    self._clean(_pick(raw, "계약명")),
-            "bsns_div":         "공사",
-            "contract_price":   _to_int(_pick(raw, "계약금액")),
+        row = {
+            "source":               self.source,
+            "notice_no":            None,   # odcloud 계약엔 공고번호 없음
+            "contract_no":          self._clean(_pick(raw, "계약번호")),
+            "contract_name":        self._clean(_pick(raw, "계약명")),
+            "bsns_div":             "공사",
+            "contract_price":       _to_int(_pick(raw, "계약금액")),
             "total_contract_price": None,
-            "contracted_at":    _to_iso(_pick(raw, "계약일")),
-            "contract_method":  self._clean(_pick(raw, "계약방법")),
-            "is_long_term":     "장기계속" if detect_long_term_from_raw(raw, _LT_KEYS) else None,
-            "demand_inst":      f"{inst} {office}".strip(),
-            "contract_inst":    self._clean(office) or inst,
-            "contractor_name":  self._clean(_pick(raw, "계약업체")),
-            "contractor_bizno": None,
-            "raw_payload":      raw,
+            "contracted_at":        _to_iso(_pick(raw, "계약일")),
+            "contract_method":      self._clean(_pick(raw, "계약방법")),
+            "contract_status":      "신규계약",
+            "contract_ord":         0,
+            "is_long_term":         "장기계속" if detect_long_term_from_raw(raw, _LT_KEYS) else None,
+            "is_joint_contract":    False,
+            "joint_contractors":    None,
+            "demand_inst":          f"{inst} {office}".strip(),
+            "contract_inst":        self._clean(office) or inst,
+            "contractor_name":      self._clean(_pick(raw, "계약업체")),
+            "contractor_bizno":     None,
+            "raw_payload":          raw,
         }
+        tier, reason = classify_contract_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     def _clean(self, v) -> Optional[str]:
         if v is None:

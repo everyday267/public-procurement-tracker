@@ -28,6 +28,12 @@ from datetime import date
 from typing import Iterator, Optional
 
 from .scraper_base import ScraperBaseAdapter
+from ..guarantee_classifier import (
+    classify_construction_type,
+    classify_contract_guarantee,
+    classify_notice_guarantee,
+    is_non_construction_service,
+)
 from ..long_term_detector import detect_long_term_from_raw
 
 logger = logging.getLogger(__name__)
@@ -133,44 +139,56 @@ class EXAdapter(ScraperBaseAdapter):
         """공사(CT) + 계약금액 100억↑ (raw 사전 필터, run_monthly 연동)."""
         code = self._clean(raw.get("pbanClssCd")) or ""
         name = self._clean(raw.get("pbanClssNm")) or ""
+        title = self._clean(raw.get("cntrtNm")) or ""
         if code not in _CONSTRUCTION_CODES and "공사" not in name:
+            return False
+        if is_non_construction_service(title, name or None):
             return False
         amt = self._to_int(raw.get("cntrtAmt"))
         return amt is not None and amt >= 10_000_000_000
 
     def normalize_contract(self, raw: dict) -> dict:
-        """계약 중심 스키마 변환 (g2b_opnstd.normalize_contract 패턴)."""
-        return {
-            "source":           self.source,
-            "notice_no":        self._clean(raw.get("scbdPbanNo")),
-            "contract_no":      self._clean(raw.get("scbdPbanNo")),
-            "contract_name":    self._clean(raw.get("cntrtNm")),
-            "bsns_div":         self._bsns_div(raw),
-            "contract_price":   self._to_int(raw.get("cntrtAmt")),
-            "contracted_at":    self._parse_dt(raw.get("cntrtCntgDates")),
-            "contract_method":  self._clean(raw.get("cmpttMthd")),
-            "is_long_term":     "장기계속" if detect_long_term_from_raw(raw, _LT_KEYS) else None,
-            "demand_inst":      "한국도로공사",
+        """계약 중심 스키마 변환 (g2b_cnstwk.normalize_contract 패턴)."""
+        row = {
+            "source":               self.source,
+            "notice_no":            self._clean(raw.get("scbdPbanNo")),
+            "contract_no":          self._clean(raw.get("scbdPbanNo")),
+            "contract_name":        self._clean(raw.get("cntrtNm")),
+            "bsns_div":             self._bsns_div(raw),
+            "contract_price":       self._to_int(raw.get("cntrtAmt")),
+            "contracted_at":        self._parse_dt(raw.get("cntrtCntgDates")),
+            "contract_method":      self._clean(raw.get("cmpttMthd")),
+            "contract_status":      "신규계약",
+            "contract_ord":         0,
+            "is_long_term":         "장기계속" if detect_long_term_from_raw(raw, _LT_KEYS) else None,
+            "is_joint_contract":    False,
+            "joint_contractors":    None,
+            "demand_inst":          "한국도로공사",
             # 계약부서(cntrtDptnm)를 계약기관으로. 주관부서(sprvDptnm)는
             # contracts 테이블에 컬럼이 없어 raw_payload로만 보존한다.
-            "contract_inst":    self._clean(raw.get("cntrtDptnm")),
-            "contractor_name":  self._clean(raw.get("cntrtCrprNm")),
-            "contractor_bizno": self._clean(raw.get("crno")),
-            "raw_payload":      raw,
+            "contract_inst":        self._clean(raw.get("cntrtDptnm")),
+            "contractor_name":      self._clean(raw.get("cntrtCrprNm")),
+            "contractor_bizno":     self._clean(raw.get("crno")),
+            "raw_payload":          raw,
         }
+        tier, reason = classify_contract_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     def normalize(self, raw: dict) -> dict:
         """공통 공고 스키마 변환 — 계약 raw 기준 (공고 API 부재로 참조용)."""
         notice_no = self._clean(raw.get("scbdPbanNo"))
-        return {
+        title = self._clean(raw.get("cntrtNm"))
+        row = {
             "notice_id":               f"ex:{notice_no}:1",
             "source":                  self.source,
             "notice_no":               notice_no,
             "notice_rev":              1,
             "agency_code":             "EX",
-            "title":                   self._clean(raw.get("cntrtNm")),
+            "title":                   title,
             "work_type":               self._bsns_div(raw) or "미분류",
-            "construction_type":       None,
+            "construction_type":       classify_construction_type(title),
             "is_long_term_continuing": detect_long_term_from_raw(raw, _LT_KEYS),
             "bid_method":              self._clean(raw.get("cmpttMthd")),
             "estimated_price":         None,   # 계약 API라 추정가격 미제공
@@ -178,10 +196,16 @@ class EXAdapter(ScraperBaseAdapter):
             "posted_at":               None,
             "bid_open_at":             None,
             "status":                  "계약체결",
+            "demand_inst":             "한국도로공사",
+            "notice_inst":             self._clean(raw.get("cntrtDptnm")) or "한국도로공사",
             "raw_payload":             raw,
             "source_hash":             self._hash(raw),
             "collected_at":            None,
         }
+        tier, reason = classify_notice_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     # ── helpers ───────────────────────────────────────────────────────────
 
