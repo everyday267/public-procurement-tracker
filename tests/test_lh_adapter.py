@@ -184,3 +184,88 @@ def test_health_check_ok(adapter):
 def test_health_check_fail(adapter):
     with patch("src.adapters.lh.get_with_retry", side_effect=ConnectionError):
         assert adapter.health_check() is False
+
+
+# ------------------------------------------------------------------ #
+# P0-P1 보강: 키 unquote / XML 오류 검증 / 용역 차단 / 컨소시엄 병합      #
+# ------------------------------------------------------------------ #
+
+def test_unquotes_encoded_service_key():
+    a = LHAdapter(service_key="abc%2B123%3D%3D")
+    assert a.service_key == "abc+123=="
+
+
+def test_xml_error_code_raises_non_retryable(adapter):
+    from src.http_client import NonRetryableAPIError
+    err_xml = "<response><header><resultCode>30</resultCode><resultMsg>KEY ERROR</resultMsg></header></response>"
+    with patch("src.adapters.lh.get_with_retry", return_value=_mock_response(err_xml)):
+        with pytest.raises(NonRetryableAPIError):
+            list(adapter.fetch_notices(date(2026, 6, 1), date(2026, 6, 30)))
+
+
+def test_xml_html_maintenance_raises_retryable(adapter):
+    from src.http_client import RetryableResponseError
+    with patch("src.adapters.lh.get_with_retry", return_value=_mock_response("<html>점검중</html>")):
+        with pytest.raises(RetryableResponseError):
+            list(adapter.fetch_notices(date(2026, 6, 1), date(2026, 6, 30)))
+
+
+def test_cstrtn_job_gb_blocks_cm_service_notice_and_contract(adapter):
+    """LH 건설사업관리(CM) 용역은 200억이 넘어도 공사 필터에서 제외돼야 함."""
+    cm_notice = {
+        "bidNum": "2026-LH-CM1",
+        "bidDegree": "2",
+        "bidnmKor": "○○지구 아파트 건설공사 건설사업관리용역",
+        "cstrtnJobGbNm": "용역",
+        "presmtPrc": "23490000000",
+    }
+    n = adapter.normalize_notice(cm_notice)
+    assert n["work_type"] == "용역"
+    assert n["notice_id"] == "lh:2026-LH-CM1:2"
+    assert adapter.passes_filter(n) is False
+
+    cm_contract = {
+        "bidNum": "2026-LH-CM1",
+        "ctrctNm": "○○지구 건설사업관리용역",
+        "cstrtnJobGbNm": "용역",
+        "ctrctAmt": "23490000000",
+    }
+    assert adapter.is_large_construction_contract(cm_contract) is False
+
+
+def test_deduplicate_contracts_merges_consortium_members(adapter):
+    """LH 공동수급 4개사 중복 행(각 487.8억)을 대표사 1건 + joint_contractors로 병합."""
+    raws = [
+        {
+            "bidNum": "2026-LH-J1", "ctrctNm": "○○지구 아파트 건설공사 2공구",
+            "cstrtnJobGbNm": "공사", "ctrctAmt": "48780000000",
+            "ctrctCntrctgDt": "2026-08-10", "tndrCtrctMedNm": "일반경쟁",
+            "ctrctVndrNm": "B건설(주)", "ctrctVndrTypeNm": "구성원",
+            "ctrctTaxregno": "222-22-22222", "revertDeptNm": "경기남부지역본부",
+        },
+        {
+            "bidNum": "2026-LH-J1", "ctrctNm": "○○지구 아파트 건설공사 2공구",
+            "cstrtnJobGbNm": "공사", "ctrctAmt": "48780000000",
+            "ctrctCntrctgDt": "2026-08-10", "tndrCtrctMedNm": "일반경쟁",
+            "ctrctVndrNm": "A종합건설(주)", "ctrctVndrTypeNm": "대표사",
+            "ctrctTaxregno": "111-11-11111", "revertDeptNm": "경기남부지역본부",
+        },
+        {
+            "bidNum": "2026-LH-J1", "ctrctNm": "○○지구 아파트 건설공사 2공구",
+            "cstrtnJobGbNm": "공사", "ctrctAmt": "48780000000",
+            "ctrctCntrctgDt": "2026-08-10", "tndrCtrctMedNm": "일반경쟁",
+            "ctrctVndrNm": "C토건(주)", "ctrctVndrTypeNm": "구성원",
+            "ctrctTaxregno": "333-33-33333", "revertDeptNm": "경기남부지역본부",
+        },
+    ]
+    normalized = [adapter.normalize_contract(r) for r in raws]
+    deduped = adapter.deduplicate_contracts(normalized)
+    assert len(deduped) == 1
+    c = deduped[0]
+    assert c["contractor_name"] == "A종합건설(주)"
+    assert c["contractor_bizno"] == "111-11-11111"
+    assert c["contract_inst"] == "경기남부지역본부"
+    assert c["demand_inst"] == "한국토지주택공사"
+    assert c["is_joint_contract"] is True
+    assert c["joint_contractors"] == "A종합건설(주), B건설(주), C토건(주)"
+    assert c["guarantee_tier"] == "의무(법정)"

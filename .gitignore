@@ -5,3 +5,6 @@ __pycache__/
 *.db-wal
 output/
 .pytest_cache/
+.venv/
+venv/
+.env

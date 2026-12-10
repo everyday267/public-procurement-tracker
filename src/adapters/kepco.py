@@ -13,8 +13,9 @@
     fetch_awards/fetch_contracts는 빈 결과를 반환하고, G2B 계약정보
     (dmndInsttNm=한국전력공사)로 보완한다 (실행계획 §8 리스크표 대응).
   - companyId로 회사를 구분한다. COM01=한전 외에 발전 자회사(COM02 서부,
-    COM04 남부, COM05 중부, COM06 남동, COM08 동서)도 같은 API로 조회 가능
-    → Phase 2 Wave B(발전 5사)에서 본 어댑터를 companyId만 바꿔 재사용 후보.
+    COM04 남부, COM05 중부, COM06 남동, COM08 동서)도 같은 API로 조회 가능.
+  - 6개 어댑터가 동일 호스트(bigdata.kepco.co.kr)를 공유하므로 모듈 공용 Session과
+    HostRateLimiter(8초 간격)를 공유해 연속 호출 시 커넥션 리셋을 완화한다.
   - 추정가격(presumedPrice)은 국가계약법상 VAT 제외 금액이므로 환산 불필요.
   - 값이 없는 필드는 "-" 문자열로 오므로 None으로 정리한다.
 """
@@ -22,28 +23,35 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import date, timedelta
 from typing import Iterator, Optional
 
 import requests
 
 from .base import BaseProcurementAdapter
-from ..http_client import get_with_retry
+from ..guarantee_classifier import (
+    classify_construction_type,
+    classify_notice_guarantee,
+    is_non_construction_service,
+)
+from ..http_client import HostRateLimiter, get_with_retry
 from ..long_term_detector import detect_long_term_from_raw
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://bigdata.kepco.co.kr/openapi/v1/electContract.do"
-# bigdata.kepco.co.kr는 단시간 연속 조회(발전 5사 순회 등)에 커넥션 리셋으로
-# 레이트리밋을 건다 (run #30에서 3개사 연속 성공 후 4번째부터 reset 확인).
-# 요청 간격을 넉넉히 잡고, 백오프도 리셋 해제까지 버티도록 길게 둔다.
-REQUEST_INTERVAL = 5.0
+# bigdata.kepco.co.kr는 단시간 연속 조회(한전 + 발전 5사 순회)에 커넥션 리셋으로
+# 레이트리밋을 건다. 6개 어댑터가 공용 Session + HostRateLimiter를 공유한다.
+REQUEST_INTERVAL = 8.0
 MAX_RETRIES = 5
-BACKOFF_BASE = 6.0  # 6/12/24/48초 — 총 90초까지 대기
+BACKOFF_BASE = 6.0       # 6/12/24/48초 — 총 90초까지 대기
 MAX_RANGE_DAYS = 90      # noticeBeginDate~noticeEndDate 최대 조회 범위
 
+_SHARED_SESSION = requests.Session()
+_SHARED_RATE_LIMITER = HostRateLimiter(min_interval=REQUEST_INTERVAL)
+
 COMPANY_KEPCO = "COM01"  # 한국전력공사
-# Phase 2 Wave B 재사용 후보: 발전 자회사 companyId (기술문서 기준)
 COMPANY_IDS = {
     "KEPCO":  "COM01",  # 한국전력공사
     "KOWEPO": "COM02",  # 한국서부발전
@@ -51,6 +59,14 @@ COMPANY_IDS = {
     "KOMIPO": "COM05",  # 한국중부발전
     "KOEN":   "COM06",  # 한국남동발전
     "EWP":    "COM08",  # 한국동서발전
+}
+COMPANY_NAMES = {
+    "KEPCO":  "한국전력공사",
+    "KOWEPO": "한국서부발전",
+    "KOSPO":  "한국남부발전",
+    "KOMIPO": "한국중부발전",
+    "KOEN":   "한국남동발전",
+    "EWP":    "한국동서발전",
 }
 
 # 코드값 → 한국어 매핑 (기술문서 세부내용 기준)
@@ -81,7 +97,9 @@ class KEPCOAdapter(BaseProcurementAdapter):
         self.company_id = company_id
         if not self.service_key:
             raise ValueError("KEPCO_API_KEY 환경변수 또는 service_key 인자 필요")
-        self.session = requests.Session()
+        # 한전·발전 5사가 동일 호스트(bigdata.kepco.co.kr)의 커넥션과 레이트리밋을 공유
+        self.session = _SHARED_SESSION
+        self.rate_limiter = _SHARED_RATE_LIMITER
 
     # ── HTTP / 파싱 ────────────────────────────────────────────────────────
 
@@ -97,14 +115,15 @@ class KEPCOAdapter(BaseProcurementAdapter):
             r = get_with_retry(
                 BASE_URL, query, timeout=self.timeout, session=self.session,
                 max_retries=MAX_RETRIES, backoff_base=BACKOFF_BASE,
-                sleep_before=REQUEST_INTERVAL, label="KEPCO",
+                sleep_before=REQUEST_INTERVAL, label=self.source.upper(),
+                rate_limiter=self.rate_limiter,
             )
         except requests.HTTPError as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
             if status == 404:
                 # bigdata API는 조회 결과가 0건인 기간·회사 조합에 404를 반환한다
                 # (2022-12-30~31 × COM06 실측 — 같은 구간 타사는 정상 응답).
-                logger.info("[KEPCO] 404 응답 → 해당 구간 공고 없음 처리 (%s)", params)
+                logger.info("[%s] 404 응답 → 해당 구간 공고 없음 처리 (%s)", self.source.upper(), params)
                 return []
             raise
         return self._parse_response(r.text)
@@ -133,33 +152,65 @@ class KEPCOAdapter(BaseProcurementAdapter):
     # ── Fetch ──────────────────────────────────────────────────────────────
 
     def fetch_notices(self, since: date, until: date) -> Iterator[dict]:
-        """입찰공고 수집 (공고일 noticeBeginDate~noticeEndDate 기준)."""
+        """입찰공고 수집 (공고일 noticeBeginDate~noticeEndDate 기준).
+
+        bigdata.kepco.co.kr는 간헐적으로 커넥션 리셋/타임아웃을 낸다. 재시도로도
+        복구 못한 90일 창 하나가 연간 수집 전체를 무너뜨리지 않도록, 창 단위
+        실패는 ERROR로 남기고 다음 창으로 진행한다(부분 수집이라도 회수).
+        """
+        failed = []
         for begin, end in self._date_chunks(since, until):
-            rows = self._get({
-                "noticeBeginDate": begin.strftime("%Y%m%d"),
-                "noticeEndDate":   end.strftime("%Y%m%d"),
-            })
-            logger.info("[KEPCO] 공고 %s~%s: %d건", begin, end, len(rows))
+            rows = self._fetch_chunk(begin, end)
+            if rows is None:
+                failed.append((begin, end))
+                continue
+            logger.info("[%s] 공고 %s~%s: %d건", self.source.upper(), begin, end, len(rows))
             yield from rows
+        if failed:
+            logger.error("[%s] 조회 실패 구간 %d개 (부분 수집): %s",
+                         self.source.upper(), len(failed),
+                         ", ".join("%s~%s" % (b, e) for b, e in failed))
+
+    def _fetch_chunk(self, begin: date, end: date, attempts: int = 3):
+        """한 90일 창을 조회. bigdata의 일시적 장애(커넥션 리셋·타임아웃·빈/비JSON
+        응답)는 몇 차례 재시도 후에도 실패하면 None을 반환해 상위에서 스킵하게 한다.
+        인증 오류 등 '오류 응답'은 설정 문제이므로 그대로 예외를 올린다."""
+        params = {
+            "noticeBeginDate": begin.strftime("%Y%m%d"),
+            "noticeEndDate":   end.strftime("%Y%m%d"),
+        }
+        for i in range(attempts):
+            try:
+                return self._get(params)
+            except (requests.ConnectionError, requests.Timeout):
+                pass  # _get 내부 재시도로도 실패 → 창 단위로 한 번 더
+            except RuntimeError as e:
+                # 빈/비JSON 응답도 bigdata 일시 장애 → 재시도. '오류 응답'은 전파.
+                if "비JSON" not in str(e):
+                    raise
+            if i < attempts - 1:
+                time.sleep(REQUEST_INTERVAL * (i + 1))
+        logger.error("[%s] 공고 %s~%s 조회 실패(%d회 재시도) — 이 구간 스킵",
+                     self.source.upper(), begin, end, attempts)
+        return None
 
     def fetch_awards(self, since: date, until: date) -> Iterator[dict]:
         """낙찰결과 — 본 API 미제공 (명세 확정). G2B 계약정보로 보완한다."""
-        logger.info("[KEPCO] 낙찰 오퍼레이션 미제공 — G2B(dmndInsttNm=한국전력공사)로 보완")
+        logger.info("[%s] 낙찰 오퍼레이션 미제공 — G2B로 보완", self.source.upper())
         return iter(())
 
     def fetch_contracts(self, since: date, until: date) -> Iterator[dict]:
         """계약체결현황 — 본 API 미제공 (명세 확정). G2B 계약정보로 보완한다."""
-        logger.info("[KEPCO] 계약 오퍼레이션 미제공 — G2B(dmndInsttNm=한국전력공사)로 보완")
+        logger.info("[%s] 계약 오퍼레이션 미제공 — G2B로 보완", self.source.upper())
         return iter(())
 
     # ── Normalize ──────────────────────────────────────────────────────────
 
     def normalize(self, raw: dict) -> dict:
         notice_no = self._clean(raw.get("no"))
-        # 차수 필드가 없으므로 1 고정 (notice_id = {source}:{공고번호}:{차수}).
-        # source/agency_code는 클래스 속성 기준 — 발전 자회사 서브클래스
-        # (kepco_family.py)가 companyId만 바꿔 그대로 재사용한다.
-        return {
+        place_name = self._clean(raw.get("placeName"))
+        default_inst = COMPANY_NAMES.get(self.agency_codes[0], self.agency_codes[0])
+        row = {
             "notice_id":               f"{self.source}:{notice_no}:1",
             "source":                  self.source,
             "notice_no":               notice_no,
@@ -176,14 +227,20 @@ class KEPCOAdapter(BaseProcurementAdapter):
             "posted_at":               self._parse_dt(raw.get("noticeDate")),
             "bid_open_at":             self._parse_dt(raw.get("endDatetime")),
             "status":                  self._status(raw),
+            "demand_inst":             place_name or default_inst,
+            "notice_inst":             place_name or default_inst,
             "raw_payload":             raw,
             "source_hash":             self._hash(raw),
             "collected_at":            None,
             # 조인·검증용 부가 정보 (공통 스키마 외)
-            "_place_name":             self._clean(raw.get("placeName")),      # 발주기관
+            "_place_name":             place_name,      # 발주기관
             "_bid_type":               self._clean(raw.get("bidType")),        # 낙찰방법
             "_progress_state":         self._clean(raw.get("progressState")),
         }
+        tier, reason = classify_notice_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     # ── Helpers ────────────────────────────────────────────────────────────
 
@@ -197,23 +254,27 @@ class KEPCOAdapter(BaseProcurementAdapter):
     def _work_type(self, raw: dict) -> str:
         """itemType(도급구분)이 1차 기준. 없으면 purchaseType으로 판별."""
         item_type = self._clean(raw.get("itemType"))
+        title = self._clean(raw.get("name")) or ""
         if item_type:
-            return _ITEM_TYPE_MAP.get(item_type, item_type)
+            mapped = _ITEM_TYPE_MAP.get(item_type, item_type)
+            if mapped == "공사" and is_non_construction_service(title, "공사"):
+                return "용역"
+            return mapped
         purchase = self._clean(raw.get("purchaseType"))
         if purchase == "Product":
             return "물품"
         if purchase == "ConstructionService":
-            # 공사/용역 통합 구분만 있을 때는 입찰건명으로 판별
-            return "공사" if "공사" in (self._clean(raw.get("name")) or "") else "용역"
+            if is_non_construction_service(title):
+                return "용역"
+            return "공사" if "공사" in title else "용역"
         return "미분류"
 
     def _construction_type(self, raw: dict) -> Optional[str]:
-        text = " ".join(str(raw.get(k, "")) for k in ["name", "bidAttendRestrict", "etc"])
-        if "전문" in text:
-            return "전문"
-        if "종합" in text:
-            return "종합"
-        return None
+        return classify_construction_type(
+            raw.get("bidAttendRestrict"),
+            raw.get("etc"),
+            raw.get("name"),
+        )
 
     def _bid_method(self, raw: dict) -> Optional[str]:
         code = self._clean(raw.get("competitionType"))

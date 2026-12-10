@@ -1,25 +1,33 @@
-"""나라장터 공공데이터개방표준서비스 어댑터 (PubDataOpnStdService v1.2).
+"""나라장터 공공데이터개방표준서비스 어댑터 (PubDataOpnStdService v1.2 — 레거시 폴백).
 
-OpenAPI 참고자료 기반:
+OpenAPI 참고자료 및 2026-11-10 조달청 조회기간 단축 정책 반영:
   - Base URL : https://apis.data.go.kr/1230000/ao/PubDataOpnStdService
-  - 입찰공고 : getDataSetOpnStdBidPblancInfo  (조회범위: 1개월)
-  - 낙찰정보 : getDataSetOpnStdScsbidInfo     (조회범위: 1주일)
-  - 계약정보 : getDataSetOpnStdCntrctInfo     (조회범위: 1주일)
+  - 입찰공고 : getDataSetOpnStdBidPblancInfo  (조회범위: 7일 — 2026-11-10 1개월→7일 단축)
+  - 낙찰정보 : getDataSetOpnStdScsbidInfo     (조회범위: 7일)
+  - 계약정보 : getDataSetOpnStdCntrctInfo     (조회범위: 1일 — 2026-11-10 7일→1일 단축)
 
-※ g2b.py(BidPublicInfoService) 대체 어댑터.
-  계약 API가 완비되어 있어 fetch_contracts()가 실제 동작함.
+※ 기본 G2B 수집은 공사 전용 어댑터(`g2b_cnstwk.py`, source='g2b')를 사용한다.
+  본 어댑터는 `--sources g2b_opnstd`로 명시 지정 시에만 동작하는 opt-in 폴백이다.
 """
 import hashlib
+import json
 import logging
 import os
 import time
 from datetime import date, timedelta
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 from urllib.parse import unquote
 
 import requests
 
 from .base import BaseProcurementAdapter
+from .g2b_cnstwk import validate_data_go_kr_json_response
+from ..guarantee_classifier import (
+    classify_construction_type,
+    classify_contract_guarantee,
+    classify_notice_guarantee,
+    is_non_construction_service,
+)
 from ..http_client import get_with_retry
 from ..long_term_detector import detect_long_term_from_raw
 
@@ -30,33 +38,28 @@ logger = logging.getLogger(__name__)
 _MAX_PAGES = 2000
 
 _BASE_URL = "https://apis.data.go.kr/1230000/ao/PubDataOpnStdService"
-_NOTICE_OP   = "getDataSetOpnStdBidPblancInfo"   # 입찰공고 (1개월 제한)
-_AWARD_OP    = "getDataSetOpnStdScsbidInfo"       # 낙찰정보 (1주일 제한)
-_CONTRACT_OP = "getDataSetOpnStdCntrctInfo"       # 계약정보 (1주일 제한)
+_NOTICE_OP   = "getDataSetOpnStdBidPblancInfo"   # 입찰공고 (2026-11-10: 7일 제한)
+_AWARD_OP    = "getDataSetOpnStdScsbidInfo"       # 낙찰정보 (7일 제한)
+_CONTRACT_OP = "getDataSetOpnStdCntrctInfo"       # 계약정보 (2026-11-10: 1일 제한)
 
 # 낙찰 조회 시 업무구분코드: 3=공사
 _BSNS_DIV_CONSTRUCTION = "3"
 
 # 장기계속 판별 필드
-_LT_KEYS = ["cntrctCnclsMthdNm", "bidNtceNm", "lngTmCntrctYn"]
+_LT_KEYS = ["cntrctCnclsMthdNm", "bidNtceNm", "lngTmCntrctYn", "lngtrmCtnuDivNm"]
 
-# 1주일 제한이 걸린 오퍼레이션의 최대 조회 일수
-_WEEKLY_LIMIT_DAYS = 7
-
-# bidNtceNo 서버측 필터 지원 여부 판별 임계값. 특정 공고번호로 조회했을 때
-# totalCount가 이보다 크면 필터가 무시된 것(전국 반환)으로 보고 폴백한다.
-_SCOPE_PROBE_MAX = 500
+# 2026-11-10 이후 조회범위 제한 일수
+_NOTICE_LIMIT_DAYS = 7
+_AWARD_LIMIT_DAYS = 7
+_CONTRACT_LIMIT_DAYS = 1
 
 # 계약 규모 필터: 계약금액 100억 이상. (공사이행보증서 대상 계약 규모 파악)
 CONTRACT_MIN_PRICE = 10_000_000_000
 
 
 class G2BOpnStdAdapter(BaseProcurementAdapter):
-    """PubDataOpnStdService 기반 어댑터.
+    """PubDataOpnStdService 기반 레거시 폴백 어댑터."""
 
-    g2b.py(BidPublicInfoService)의 대체 어댑터로,
-    입찰공고·낙찰·계약 세 오퍼레이션이 모두 실제 동작한다.
-    """
     source = "g2b_opnstd"
     agency_codes = ["G2B"]
 
@@ -82,9 +85,8 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
         # type: (str, dict, int) -> Iterator[Dict]
         """단일 날짜 범위로 API 호출 → items를 페이지 단위로 yield.
 
-        제너레이터라 호출부에서 스트리밍 필터가 가능하고 전체 결과를 메모리에
-        쌓지 않는다. totalCount/진행 상황을 로그로 남겨 대량 수집을 관측 가능하게
-        하고, max_pages 안전장치로 폭주를 막는다.
+        data.go.kr JSON/XML 게이트웨이 응답을 검증하여 resultCode!='00'이나
+        HTML 점검 페이지가 0건 성공으로 묻히지 않게 한다.
         """
         url = "{}/{}".format(_BASE_URL, operation)
         page_no = 1
@@ -98,10 +100,23 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
                 "pageNo": page_no,
             }
             query.update(params)
+
+            parsed_holder: dict = {}
+
+            def _validate(resp):
+                parsed_holder["data"] = validate_data_go_kr_json_response(
+                    resp, service_name=f"G2B_OPNSTD:{operation}"
+                )
+
             resp = get_with_retry(
                 url, query, timeout=self.timeout, session=self.session, label="G2B",
+                max_retries=6, backoff_base=3.0, validate_response=_validate,
             )
-            data = resp.json()
+            data = parsed_holder.get("data")
+            if data is None:
+                data = validate_data_go_kr_json_response(
+                    resp, service_name=f"G2B_OPNSTD:{operation}"
+                )
 
             body = data.get("response", {}).get("body", {})
             total_count = int(body.get("totalCount", 0) or 0)
@@ -130,37 +145,39 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
             if page_no % 50 == 0:
                 logger.info("[G2B] %s 진행 page=%d fetched=%d/%d",
                             operation, page_no, fetched, total_count)
-            time.sleep(self.rate_limit)
+            if self.rate_limit:
+                time.sleep(self.rate_limit)
 
-    def _request_weekly_chunks(self, operation, since, until, extra_params):
-        # type: (str, date, date, dict) -> Iterator[Dict]
-        """조회범위 1주일 제한 오퍼레이션 대응: 7일 단위로 분할 호출."""
+    def _date_windows(self, since: date, until: date, days: int) -> Iterator[Tuple[date, date]]:
         cursor = since
         while cursor <= until:
-            chunk_end = min(cursor + timedelta(days=_WEEKLY_LIMIT_DAYS - 1), until)
+            end = min(cursor + timedelta(days=days - 1), until)
+            yield cursor, end
+            cursor = end + timedelta(days=1)
+
+    def _request_contract_chunks(self, operation, since, until, extra_params):
+        # type: (str, date, date, dict) -> Iterator[Dict]
+        """조회범위 1일 제한 오퍼레이션 대응(2026-11-10 개정): 1일 단위로 분할 호출."""
+        for ws, we in self._date_windows(since, until, _CONTRACT_LIMIT_DAYS):
             params = {
-                "cntrctCnclsBgnDate": cursor.strftime("%Y%m%d"),
-                "cntrctCnclsEndDate": chunk_end.strftime("%Y%m%d"),
+                "cntrctCnclsBgnDate": ws.strftime("%Y%m%d"),
+                "cntrctCnclsEndDate": we.strftime("%Y%m%d"),
             }
             params.update(extra_params)
             for item in self._request(operation, params):
                 yield item
-            cursor = chunk_end + timedelta(days=1)
 
     def _request_weekly_chunks_award(self, since, until):
         # type: (date, date) -> Iterator[Dict]
-        """낙찰정보 전용 분할 호출 (개찰일시 기준, bsnsDivCd=공사 고정)."""
-        cursor = since
-        while cursor <= until:
-            chunk_end = min(cursor + timedelta(days=_WEEKLY_LIMIT_DAYS - 1), until)
+        """낙찰정보 전용 분할 호출 (개찰일시 기준, bsnsDivCd=공사 고정, 7일 단위)."""
+        for ws, we in self._date_windows(since, until, _AWARD_LIMIT_DAYS):
             params = {
                 "bsnsDivCd": _BSNS_DIV_CONSTRUCTION,
-                "opengBgnDt": cursor.strftime("%Y%m%d") + "0000",
-                "opengEndDt": chunk_end.strftime("%Y%m%d") + "2359",
+                "opengBgnDt": ws.strftime("%Y%m%d") + "0000",
+                "opengEndDt": we.strftime("%Y%m%d") + "2359",
             }
             for item in self._request(_AWARD_OP, params):
                 yield item
-            cursor = chunk_end + timedelta(days=1)
 
     def _to_int(self, value):
         # type: (object) -> Optional[int]
@@ -186,17 +203,26 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
 
     def _is_construction(self, raw):
         # type: (dict) -> bool
-        value = " ".join(str(raw.get(k, "")) for k in ["bsnsDivNm", "bidNtceNm"])
-        return "공사" in value
+        """bsnsDivNm 엄격 판별 + 감리/설계/CM 오탐 차단.
+
+        bsnsDivNm이 명시되어 있으면 반드시 '공사'여야 한다(기존에는 제목에 '공사'가
+        들어가면 bsnsDivNm='용역'인 감리자 모집 302억 건이 공사로 오탐됐다).
+        """
+        bsns = str(raw.get("bsnsDivNm") or "").strip()
+        title = str(raw.get("bidNtceNm") or "")
+        if is_non_construction_service(title, bsns or None):
+            return False
+        if bsns:
+            return "공사" in bsns
+        return "공사" in title
 
     def _construction_type(self, raw):
         # type: (dict) -> Optional[str]
-        text = " ".join(str(raw.get(k, "")) for k in ["indstrytyLmtYn", "bidprcPsblIndstrytyNm", "bidNtceNm"])
-        if "전문" in text:
-            return "전문"
-        if "종합" in text:
-            return "종합"
-        return None
+        return classify_construction_type(
+            raw.get("bidprcPsblIndstrytyNm"),
+            raw.get("indstrytyLmtYn"),
+            raw.get("bidNtceNm"),
+        )
 
     # ------------------------------------------------------------------ #
     # 공개 인터페이스                                                        #
@@ -204,45 +230,26 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
 
     def fetch_notices(self, since, until):
         # type: (date, date) -> Iterator[Dict]
-        """입찰공고 수집 (입찰공고일시 기준, 1개월 제한 → 월 단위 호출 가능)."""
-        params = {
-            "bidNtceBgnDt": since.strftime("%Y%m%d") + "0000",
-            "bidNtceEndDt": until.strftime("%Y%m%d") + "2359",
-        }
-        for item in self._request(_NOTICE_OP, params):
-            yield item
+        """입찰공고 수집 (입찰공고일시 기준, 2026-11-10 개정 7일 단위 자동 분할)."""
+        for begin, end in self._date_windows(since, until, _NOTICE_LIMIT_DAYS):
+            params = {
+                "bidNtceBgnDt": begin.strftime("%Y%m%d") + "0000",
+                "bidNtceEndDt": end.strftime("%Y%m%d") + "2359",
+            }
+            for item in self._request(_NOTICE_OP, params):
+                yield item
 
     def fetch_awards(self, since, until):
         # type: (date, date) -> Iterator[Dict]
-        """낙찰정보 수집 (개찰일시 기준, 1주일 단위 자동 분할)."""
+        """낙찰정보 수집 (개찰일시 기준, 7일 단위 자동 분할)."""
         for item in self._request_weekly_chunks_award(since, until):
             yield item
 
     def fetch_contracts(self, since, until):
         # type: (date, date) -> Iterator[Dict]
-        """계약정보 수집 (계약체결일자 기준, 1주일 단위 자동 분할).
-
-        g2b.py에서 placeholder였던 부분이 실제 동작하는 구현으로 완성됨.
-        insttDivCd/insttCd 미지정 시 전체 기관 조회.
-        """
-        for item in self._request_weekly_chunks(_CONTRACT_OP, since, until, {}):
+        """계약정보 수집 (계약체결일자 기준, 2026-11-10 개정 1일 단위 자동 분할)."""
+        for item in self._request_contract_chunks(_CONTRACT_OP, since, until, {}):
             yield item
-
-    # ── 대상 공고번호(bidNtceNo) 기반 스코프 조회 ──────────────────────────
-    #
-    # 개방표준 계약/낙찰 API는 서버측 기관·공사 필터가 없어 전국을 전부
-    # 순회해야 했다(월 수십분). 우리가 필요한 건 필터된 공고(공사 100억↑)에
-    # 매칭되는 건뿐이므로, bidNtceNo로 좁혀 조회한다. 단 이 파라미터가
-    # 서버측에서 실제로 적용되는지 불확실하므로 probe로 검증하고, 미지원이면
-    # 기존 전국 스윕으로 안전하게 폴백한다.
-
-    def _weekly_windows(self, since, until):
-        # type: (date, date) -> Iterator[Tuple[date, date]]
-        cursor = since
-        while cursor <= until:
-            end = min(cursor + timedelta(days=_WEEKLY_LIMIT_DAYS - 1), until)
-            yield cursor, end
-            cursor = end + timedelta(days=1)
 
     def _contract_params(self, ws, we):
         # type: (date, date) -> dict
@@ -251,64 +258,22 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
             "cntrctCnclsEndDate": we.strftime("%Y%m%d"),
         }
 
-    def _award_params(self, ws, we):
-        # type: (date, date) -> dict
-        return {
-            "bsnsDivCd": _BSNS_DIV_CONSTRUCTION,
-            "opengBgnDt": ws.strftime("%Y%m%d") + "0000",
-            "opengEndDt": we.strftime("%Y%m%d") + "2359",
-        }
-
-    def _total_count(self, operation, params):
-        # type: (str, dict) -> Optional[int]
-        """numOfRows=1로 totalCount만 조회. 실패 시 None."""
-        url = "{}/{}".format(_BASE_URL, operation)
-        query = {"serviceKey": self.api_key, "type": "json", "numOfRows": 1, "pageNo": 1}
-        query.update(params)
-        try:
-            resp = get_with_retry(url, query, timeout=self.timeout,
-                                  session=self.session, label="G2B")
-            body = resp.json().get("response", {}).get("body", {})
-            return int(body.get("totalCount", 0) or 0)
-        except Exception:
-            return None
-
-    def _fetch_scoped_or_sweep(self, operation, notice_nos, since, until, param_builder):
-        # type: (str, set, date, date, Callable) -> Iterator[Dict]
-        """bidNtceNo 스코프 조회. 서버측 필터 미지원이면 전국 스윕 폴백."""
-        if not notice_nos:
-            return  # 대상 공고 없음 → 조회 불필요
-        windows = list(self._weekly_windows(since, until))
-        sample = next(iter(notice_nos))
-        probe = self._total_count(operation, dict(param_builder(*windows[0]), bidNtceNo=sample))
-        if probe is not None and probe <= _SCOPE_PROBE_MAX:
-            logger.info("[G2B] %s: bidNtceNo 서버측 필터 사용 (공고 %d개 × 주 %d개)",
-                        operation, len(notice_nos), len(windows))
-            for no in notice_nos:
-                for ws, we in windows:
-                    params = dict(param_builder(ws, we), bidNtceNo=no)
-                    for item in self._request(operation, params, max_pages=5):
-                        yield item
-        else:
-            logger.warning("[G2B] %s: bidNtceNo 필터 미지원(probe=%s) → 전국 스윕 폴백",
-                           operation, probe)
-            for ws, we in windows:
-                for item in self._request(operation, param_builder(ws, we)):
-                    yield item
-
     def fetch_contracts_scoped(self, notice_nos, since, until):
         # type: (set, date, date) -> Iterator[Dict]
-        """필터된 공고번호에 대한 계약만 조회 (전국 순회 회피)."""
-        for item in self._fetch_scoped_or_sweep(
-                _CONTRACT_OP, notice_nos, since, until, self._contract_params):
-            yield item
+        """계약 수집 (1일 단위 스윕 + 어댑터단 공사 100억↑ 필터)."""
+        kept = 0
+        for ws, we in self._date_windows(since, until, _CONTRACT_LIMIT_DAYS):
+            for item in self._request(_CONTRACT_OP, self._contract_params(ws, we)):
+                if self.is_large_construction_contract(item):
+                    kept += 1
+                    yield item
+        logger.info("[G2B_OPNSTD] 계약 일별 스윕 완료 %s~%s: 공사100억↑ %d건", since, until, kept)
 
     def fetch_awards_scoped(self, notice_nos, since, until):
         # type: (set, date, date) -> Iterator[Dict]
-        """필터된 공고번호에 대한 낙찰만 조회 (전국 순회 회피)."""
-        for item in self._fetch_scoped_or_sweep(
-                _AWARD_OP, notice_nos, since, until, self._award_params):
-            yield item
+        """낙찰 수집 — 개방표준 낙찰 API는 공고번호 타겟 불가로 레거시 폴백에서는 생략."""
+        logger.info("[G2B_OPNSTD] 낙찰 스코프 수집 생략(개방표준 API 공고번호 타겟 불가)")
+        return iter(())
 
     def normalize(self, raw):
         # type: (dict) -> dict
@@ -316,17 +281,24 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
         notice_no  = raw.get("bidNtceNo") or raw.get("ntceNo")
         notice_rev = self._to_int(raw.get("bidNtceOrd")) or 0
         payload_hash = hashlib.sha256(
-            str(sorted(raw.items())).encode()
+            json.dumps(raw, sort_keys=True, ensure_ascii=False, default=str).encode()
         ).hexdigest()
 
-        return {
-            "notice_id":               "g2b_opnstd:{}:{}".format(notice_no, notice_rev),
+        notice_url = None
+        if notice_no:
+            notice_url = (
+                "https://www.g2b.go.kr/link/PNPE027_01/single/"
+                f"?bidPbancNo={notice_no}&bidPbancOrd={notice_rev:03d}"
+            )
+
+        row = {
+            "notice_id":               "{}:{}:{}".format(self.source, notice_no, notice_rev),
             "source":                  self.source,
             "notice_no":               notice_no,
             "notice_rev":              notice_rev,
             "agency_code":             "G2B",
             "title":                   raw.get("bidNtceNm"),
-            "work_type":               "공사" if self._is_construction(raw) else raw.get("bsnsDivNm"),
+            "work_type":               "공사" if self._is_construction(raw) else (raw.get("bsnsDivNm") or "용역"),
             "construction_type":       self._construction_type(raw),
             "is_long_term_continuing": detect_long_term_from_raw(raw, _LT_KEYS),
             "bid_method":              raw.get("cntrctCnclsMthdNm") or raw.get("bidwinrDcsnMthdNm"),
@@ -335,6 +307,9 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
             "posted_at":               raw.get("bidNtceDate"),
             "bid_open_at":             raw.get("opengDate") or raw.get("bidClseDate"),
             "status":                  raw.get("bidNtceSttusNm") or raw.get("cntrctCnclsSttusNm") or "공고중",
+            "demand_inst":             raw.get("dmndInsttNm"),   # 수요기관명
+            "notice_inst":             raw.get("ntceInsttNm"),   # 공고기관명(발주처)
+            "notice_url":              notice_url,
             "raw_payload":             raw,
             "source_hash":             payload_hash,
             "collected_at":            None,
@@ -346,15 +321,18 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
             "_contract_date":          raw.get("cntrctCnclsDate"),
             "_demand_inst":            raw.get("dmndInsttNm"),
         }
+        tier, reason = classify_notice_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     def normalize_contract(self, raw):
         # type: (dict) -> dict
-        """계약 레코드를 계약 중심 스키마로 변환 (체결일 기준 독립 수집용).
-
-        getDataSetOpnStdCntrctInfo 실제 필드 기반. 공고 매칭 없이 계약 자체가
-        1급 데이터가 된다. rprsntCorpNm(계약상대자)이 사실상 낙찰자 역할.
-        """
-        return {
+        """계약 레코드를 계약 중심 스키마로 변환 (체결일 기준 독립 수집용)."""
+        ord_val = self._to_int(raw.get("cntrctChgOrd") or raw.get("cntrctOrd"))
+        contract_ord = ord_val if ord_val is not None else 0
+        is_joint = str(raw.get("cmmnCntrctYn", "")).upper() == "Y"
+        row = {
             "source":               self.source,
             "notice_no":            raw.get("bidNtceNo"),
             "contract_no":          raw.get("cntrctNo"),
@@ -366,7 +344,10 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
             "contracted_at":        raw.get("cntrctCnclsDate"),
             "contract_method":      raw.get("cntrctCnclsMthdNm"),
             "contract_status":      raw.get("cntrctCnclsSttusNm"),
+            "contract_ord":         contract_ord,
             "is_long_term":         raw.get("lngtrmCtnuDivNm"),
+            "is_joint_contract":    is_joint,
+            "joint_contractors":    None,
             "demand_inst":          raw.get("dmndInsttNm"),
             "contract_inst":        raw.get("cntrctInsttNm"),
             "contractor_name":      raw.get("rprsntCorpNm"),
@@ -374,22 +355,35 @@ class G2BOpnStdAdapter(BaseProcurementAdapter):
             "contract_period":      raw.get("cntrctPrd"),
             "raw_payload":          raw,
         }
+        tier, reason = classify_contract_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     def is_large_construction_contract(self, raw):
         # type: (dict) -> bool
-        """공사 + 계약금액 100억↑ 계약인지 (raw 레코드 기준, 빠른 사전 필터)."""
-        if "공사" not in str(raw.get("bsnsDivNm", "")):
+        """공사 + 100억↑ 계약인지 (raw 레코드 기준, 빠른 사전 필터).
+
+        장기계속공사의 차수(연차) 계약은 cntrctAmt(이번 차수 금액)가 100억
+        미만이어도 ttalCntrctAmt(총계약금액)가 100억↑이면 대상이다.
+        """
+        bsns = str(raw.get("bsnsDivNm", "")).strip()
+        name = str(raw.get("cntrctNm") or raw.get("bidNtceNm") or "")
+        if "공사" not in bsns or is_non_construction_service(name, bsns):
             return False
-        amt = self._to_int(raw.get("cntrctAmt")) or self._to_int(raw.get("ttalCntrctAmt"))
-        return amt is not None and amt >= CONTRACT_MIN_PRICE
+        amounts = [a for a in (self._to_int(raw.get("cntrctAmt")),
+                               self._to_int(raw.get("ttalCntrctAmt"))) if a is not None]
+        return bool(amounts) and max(amounts) >= CONTRACT_MIN_PRICE
 
     def health_check(self):
         # type: () -> bool
         try:
-            # 첫 페이지만 확인 (max_pages=1). 예외 없이 순회되면 정상.
+            today = date.today()
+            begin = (today - timedelta(days=2)).strftime("%Y%m%d") + "0000"
+            end = today.strftime("%Y%m%d") + "2359"
             for _ in self._request(
                 _NOTICE_OP,
-                {"bidNtceBgnDt": "202601010000", "bidNtceEndDt": "202601072359"},
+                {"bidNtceBgnDt": begin, "bidNtceEndDt": end},
                 max_pages=1,
             ):
                 break

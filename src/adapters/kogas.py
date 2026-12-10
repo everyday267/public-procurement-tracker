@@ -25,6 +25,10 @@ from datetime import date
 from typing import Iterable, Iterator, Optional
 
 from .scraper_base import ScraperBaseAdapter
+from ..guarantee_classifier import (
+    classify_construction_type,
+    classify_notice_guarantee,
+)
 from ..http_client import post_with_retry
 from ..long_term_detector import detect_long_term
 
@@ -131,6 +135,12 @@ class KOGASAdapter(ScraperBaseAdapter):
 
     def fetch_notices(self, since: date, until: date) -> Iterator[dict]:
         """목록 순회 → 공고번호 앞 8자리(공고일) 기간 필터 → 상세 보강."""
+        if (date.today() - until).days > 45:
+            logger.warning(
+                "[KOGAS] bid.kogas.or.kr 진행 공고 목록은 최근 공고 위주로만 노출됩니다 "
+                "(조회 종료일=%s, 과거 백필은 0건일 수 있음 — G2B 계약정보로 보완).",
+                until,
+            )
         s, u = since.strftime("%Y%m%d"), until.strftime("%Y%m%d")
         for page_html in self.fetch_list_pages(since, until):
             for row in self.parse_rows(page_html):
@@ -169,7 +179,7 @@ class KOGASAdapter(ScraperBaseAdapter):
         nc, bc = raw.get("notice_code"), raw.get("bid_code") or "001"
         rev = int(raw.get("round") or 1)
         title = self._clean(raw.get("title")) or ""
-        return {
+        row = {
             "notice_id":               f"kogas:{nc}-{bc}:{rev}",
             "source":                  self.source,
             "notice_no":               f"{nc}{bc}",
@@ -188,17 +198,19 @@ class KOGASAdapter(ScraperBaseAdapter):
             "bid_open_at":             self._parse_dt(raw.get("open_dt_d")
                                                       or raw.get("open_dt")),
             "status":                  self._clean(raw.get("bid_kind")) or "공고중",
+            "demand_inst":             "한국가스공사",
+            "notice_inst":             "한국가스공사",
             "raw_payload":             raw,
             "source_hash":             self._hash(raw),
             "collected_at":            None,
         }
+        tier, reason = classify_notice_guarantee(row)
+        row["guarantee_tier"] = tier
+        row["guarantee_reason"] = reason
+        return row
 
     def _construction_type(self, text: str) -> Optional[str]:
-        if "전문" in text:
-            return "전문"
-        if "종합" in text:
-            return "종합"
-        return None
+        return classify_construction_type(text)
 
     def health_check(self) -> bool:
         try:

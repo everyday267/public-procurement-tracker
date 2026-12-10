@@ -158,31 +158,49 @@ def test_vat_exclusion(adapter):
 
 
 # ------------------------------------------------------------------ #
-# 날짜 분할 테스트 — 7일 단위 쫙크 분할                             #
+# 비공사 용역 오탐 차단 테스트                                           #
 # ------------------------------------------------------------------ #
 
-def test_weekly_chunk_split(adapter):
-    """쫙크 분할 로직: 14일 범위 → _request 2회 호출 확인."""
+def test_non_construction_service_blocked_even_with_gongsa_in_title(adapter):
+    """bsnsDivNm='용역'이면 제목에 '공사'가 있어도 공사로 오탐되면 안 됨."""
+    raw = {
+        "bidNtceNo": "R26BK9990001",
+        "bidNtceOrd": "000",
+        "bidNtceNm": "○○지구 주택건설공사 감리자 모집공고",
+        "bsnsDivNm": "용역",
+        "presmptPrce": "30200000000",
+    }
+    n = adapter.normalize(raw)
+    assert n["work_type"] == "용역"
+    assert adapter.passes_filter(n) is False
+
+
+# ------------------------------------------------------------------ #
+# 날짜 분할 테스트 — 2026-11-10 개정 (공고 7일 / 낙찰 7일 / 계약 1일)     #
+# ------------------------------------------------------------------ #
+
+def test_contract_daily_chunk_split(adapter):
+    """계약 1일 제한(2026-11-10 개정): 14일 범위 → _request 14회 호출."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_contracts(
             since=date(2026, 6, 1),
             until=date(2026, 6, 14),
         ))
-        assert mock_req.call_count == 2
+        assert mock_req.call_count == 14
 
 
-def test_weekly_chunk_exact_7days(adapter):
-    """7일 정확히 → _request 1회만 호출."""
+def test_contract_daily_chunk_exact_7days(adapter):
+    """계약 7일 범위 → 1일 단위 7회 호출."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_contracts(
             since=date(2026, 6, 1),
             until=date(2026, 6, 7),
         ))
-        assert mock_req.call_count == 1
+        assert mock_req.call_count == 7
 
 
 def test_award_weekly_chunk_split(adapter):
-    """낙찰 쫙크 분할: 21일 범위 → _request 3회."""
+    """낙찰 7일 분할: 21일 범위 → _request 3회."""
     with patch.object(adapter, "_request", return_value=[]) as mock_req:
         list(adapter.fetch_awards(
             since=date(2026, 6, 1),
@@ -191,54 +209,68 @@ def test_award_weekly_chunk_split(adapter):
         assert mock_req.call_count == 3
 
 
-# ------------------------------------------------------------------ #
-# bidNtceNo 스코프 조회 (probe 검증 + 폴백)                            #
-# ------------------------------------------------------------------ #
+def test_notice_single_month_splits_by_7days(adapter):
+    """공고 7일 제한(2026-11-10 개정): 31일(3월) → 5회 분할 (7+7+7+7+3)."""
+    with patch.object(adapter, "_request", return_value=[]) as mock_req:
+        list(adapter.fetch_notices(since=date(2025, 3, 1), until=date(2025, 3, 31)))
+    assert mock_req.call_count == 5
+    p1 = mock_req.call_args_list[0].args[1]
+    p5 = mock_req.call_args_list[4].args[1]
+    assert p1["bidNtceBgnDt"] == "202503010000"
+    assert p1["bidNtceEndDt"] == "202503072359"
+    assert p5["bidNtceBgnDt"] == "202503290000"
+    assert p5["bidNtceEndDt"] == "202503312359"
 
-def test_scoped_contracts_uses_bidntceno_when_filter_supported(adapter):
-    """probe totalCount가 작으면 공고번호별 스코프 조회를 쓴다."""
-    with patch.object(adapter, "_total_count", return_value=1) as probe, \
-         patch.object(adapter, "_request", return_value=iter([])) as req:
+
+def test_notice_exact_7days_one_call(adapter):
+    """정확히 7일 범위는 공고 _request 1회만 호출."""
+    with patch.object(adapter, "_request", return_value=[]) as mock_req:
+        list(adapter.fetch_notices(since=date(2025, 3, 1), until=date(2025, 3, 7)))
+    assert mock_req.call_count == 1
+
+
+def test_notice_quarter_splits_by_7days(adapter):
+    """분기(90일: 2025-01-01~03-31) → 7일 단위 13회 분할."""
+    with patch.object(adapter, "_request", return_value=[]) as mock_req:
+        list(adapter.fetch_notices(since=date(2025, 1, 1), until=date(2025, 3, 31)))
+    assert mock_req.call_count == 13
+
+
+def test_contracts_sweep_daily_windows_no_bidntceno(adapter):
+    """계약 스윕은 1일 창으로 순회하고 bidNtceNo는 쓰지 않는다."""
+    with patch.object(adapter, "_request", return_value=iter([])) as req:
         list(adapter.fetch_contracts_scoped(
-            {"N1", "N2"}, date(2026, 6, 1), date(2026, 6, 30)))
-    probe.assert_called_once()
-    # 공고 2개 × 주 5개(6/1~6/30) = 10회, 모두 bidNtceNo 포함
-    assert req.call_count == 10
-    for call in req.call_args_list:
-        assert "bidNtceNo" in call.args[1]
-
-
-def test_scoped_contracts_falls_back_to_sweep_when_filter_ignored(adapter):
-    """probe totalCount가 크면(필터 무시) 전국 스윕으로 폴백한다."""
-    with patch.object(adapter, "_total_count", return_value=99999), \
-         patch.object(adapter, "_request", return_value=iter([])) as req:
-        list(adapter.fetch_contracts_scoped(
-            {"N1"}, date(2026, 6, 1), date(2026, 6, 30)))
-    # 폴백: 주 5개 스윕, bidNtceNo 없음
+            {"N1", "N2"}, date(2026, 6, 1), date(2026, 6, 5)))
     assert req.call_count == 5
     for call in req.call_args_list:
-        assert "bidNtceNo" not in call.args[1]
+        params = call.args[1]
+        assert "bidNtceNo" not in params
+        assert params["cntrctCnclsBgnDate"] == params["cntrctCnclsEndDate"]
+    assert req.call_args_list[0].args[1]["cntrctCnclsBgnDate"] == "20260601"
+    assert req.call_args_list[4].args[1]["cntrctCnclsEndDate"] == "20260605"
 
 
-def test_scoped_empty_notice_set_fetches_nothing(adapter):
-    """대상 공고가 없으면 아무 요청도 하지 않는다."""
-    with patch.object(adapter, "_total_count") as probe, \
-         patch.object(adapter, "_request") as req:
-        result = list(adapter.fetch_contracts_scoped(
-            set(), date(2026, 6, 1), date(2026, 6, 30)))
-    assert result == []
-    probe.assert_not_called()
+def test_contracts_sweep_yields_only_large_construction(adapter):
+    """공사 + 계약금액/총액 100억↑만 통과시킨다(물품·소액 제외)."""
+    big = {"bsnsDivNm": "공사", "cntrctAmt": "15000000000", "cntrctNm": "A공사"}
+    installment = {"bsnsDivNm": "공사", "cntrctAmt": "3000000000",
+                   "ttalCntrctAmt": "40000000000", "cntrctNm": "B 장기계속"}  # 차수 소액·총액 100억↑
+    small = {"bsnsDivNm": "공사", "cntrctAmt": "5000000000", "cntrctNm": "C 소액"}
+    goods = {"bsnsDivNm": "물품", "cntrctAmt": "20000000000", "cntrctNm": "D 물품"}
+    rows = [big, installment, small, goods]
+    with patch.object(adapter, "_request", side_effect=lambda *a, **k: iter(rows)):
+        got = list(adapter.fetch_contracts_scoped(
+            set(), date(2026, 6, 1), date(2026, 6, 1)))  # 1일 → _request 1회
+    assert got == [big, installment]
+
+
+def test_awards_scoped_returns_empty_without_requests(adapter):
+    """낙찰 스코프 수집은 생략(빈 결과) — 요청도 하지 않는다."""
+    with patch.object(adapter, "_request") as req:
+        got = list(adapter.fetch_awards_scoped(
+            {"N1"}, date(2026, 6, 1), date(2026, 6, 30)))
+    assert got == []
     req.assert_not_called()
-
-
-def test_scoped_probe_none_falls_back(adapter):
-    """probe가 None(오류)이면 안전하게 전국 스윕으로 폴백한다."""
-    with patch.object(adapter, "_total_count", return_value=None), \
-         patch.object(adapter, "_request", return_value=iter([])) as req:
-        list(adapter.fetch_awards_scoped(
-            {"N1"}, date(2026, 6, 1), date(2026, 6, 7)))
-    assert req.call_count == 1  # 1주 스윕
-    assert "bidNtceNo" not in req.call_args_list[0].args[1]
 
 
 # ------------------------------------------------------------------ #
@@ -276,3 +308,22 @@ def test_is_large_construction_contract(adapter):
     assert adapter.is_large_construction_contract(small) is False
     assert adapter.is_large_construction_contract(service) is False
     assert adapter.is_large_construction_contract(at_threshold) is True
+
+
+def test_is_large_construction_contract_installment_of_big_total(adapter):
+    """장기계속공사 차수 계약: 차수 금액 30억 + 총계약금액 380억 → 대상.
+
+    (기존 `cntrctAmt or ttal` 구현은 차수 금액만 보고 탈락시켜, 성능개선·
+    교량 등 연차계약 100억↑ 공사가 계약 탭에서 통째로 빠졌다.)
+    """
+    installment = {"bsnsDivNm": "공사",
+                   "cntrctAmt": "3000000000",          # 30억 (이번 차수)
+                   "ttalCntrctAmt": "38000000000"}     # 380억 (총액)
+    assert adapter.is_large_construction_contract(installment) is True
+    # 총액도 100억 미만이면 여전히 제외
+    small_both = {"bsnsDivNm": "공사",
+                  "cntrctAmt": "3000000000", "ttalCntrctAmt": "8000000000"}
+    assert adapter.is_large_construction_contract(small_both) is False
+    # 총액만 있는 레코드(차수 금액 미기재)도 총액 기준 판단
+    total_only = {"bsnsDivNm": "공사", "ttalCntrctAmt": "12000000000"}
+    assert adapter.is_large_construction_contract(total_only) is True
